@@ -90,9 +90,15 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "indexer_kv_dtype='mxfp4' on ROCm is only supported for "
                 "DeepSeek-V4 and DeepSeek-V4.1."
             )
-        if get_cdna_version() != 4:
+        from vllm.v1.attention.ops.rocm_opus_mxfp4_indexer import (
+            opus_mxfp4_indexer_supported,
+        )
+
+        if get_cdna_version() != 4 and not opus_mxfp4_indexer_supported():
             raise ValueError(
-                "indexer_kv_dtype='mxfp4' on ROCm requires CDNA4 (MI350X/MI355X)."
+                "indexer_kv_dtype='mxfp4' on ROCm requires CDNA4 (MI350X/MI355X), "
+                "or gfx1250 with an aiter whose OPUS MXFP4 MQA-logits kernels "
+                "read block-strided pages."
             )
         if not rocm_aiter_ops.is_enabled():
             raise ValueError(

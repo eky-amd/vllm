@@ -832,6 +832,12 @@ def _indexer_sparse_logits_supported(vllm_config: "VllmConfig") -> bool:
     block = getattr(hf_config, "candidate_block_size", 0)
     topk_blocks = getattr(hf_config, "candidate_topk_blocks", 0)
     parallel = vllm_config.parallel_config
+    if current_platform.is_rocm() and block > 0 and topk_blocks > 0:
+        from vllm.v1.attention.ops.rocm_opus_mxfp4_indexer import (
+            opus_mxfp4_indexer_default,
+        )
+
+        return opus_mxfp4_indexer_default(vllm_config)
     if (
         block <= 0
         or topk_blocks <= 0

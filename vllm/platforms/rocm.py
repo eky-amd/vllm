@@ -410,17 +410,32 @@ def get_rdna_version() -> float:
 
 
 def _maybe_default_dsv4_mxfp4_indexer(vllm_config: "VllmConfig") -> None:
-    """Default DeepSeek-V4's sparse indexer K cache to MXFP4 on CDNA4.
+    """Default DeepSeek-V4's sparse indexer K cache to MXFP4 on CDNA4, and
+    DeepSeek-V4.1's on gfx1250 where aiter's OPUS kernels can read it.
 
     aiter's paged MXFP4 indexer is faster than FP8 on MI350/MI355 (lower
     TTFT/TPOT, ~9% more KV cache) with near-lossless accuracy. Only rewrite
     "auto" and fall back to FP8 silently when the MXFP4 path can't run, so
     configs that worked before never start failing.
     """
+    from vllm.v1.attention.ops.rocm_opus_mxfp4_indexer import (
+        opus_mxfp4_indexer_default,
+    )
+
+    attention_config = vllm_config.attention_config
+    if attention_config.indexer_kv_dtype == "auto" and opus_mxfp4_indexer_default(
+        vllm_config
+    ):
+        attention_config.indexer_kv_dtype = "mxfp4"
+        logger.info_once(
+            "DeepSeek-V4.1 on gfx1250: using the MXFP4 sparse indexer K cache "
+            "on aiter's OPUS kernels by default. Pass --attention-config "
+            '\'{"indexer_kv_dtype": "fp8"}\' to use the FP8 indexer cache.'
+        )
+        return
     hf_config = getattr(vllm_config.model_config, "hf_config", None)
     if getattr(hf_config, "model_type", None) != "deepseek_v4":
         return
-    attention_config = vllm_config.attention_config
     parallel_config = vllm_config.parallel_config
     if (
         attention_config.indexer_kv_dtype != "auto"

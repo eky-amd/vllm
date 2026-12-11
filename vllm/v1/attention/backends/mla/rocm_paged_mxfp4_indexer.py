@@ -10,6 +10,11 @@ this for any model's indexer, and a two-level indexer's candidate blocks once
 a subclass sets their size. DeepSeek-V4.1's builder does, and with
 `AttentionConfig.indexer_sparse_logits` adds the per-step state the
 candidate consumers share.
+
+On gfx1250 the same plans drive AITER's OPUS kernels instead (see
+`rocm_opus_mxfp4_indexer`): the cache keeps the natural page order, there is
+no decode schedule, and the consumers' candidate pool is resolved into
+page tables this builder owns.
 """
 
 from dataclasses import dataclass, field, fields, replace
@@ -33,6 +38,12 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadataBuilder,
     DeepseekV32IndexerPrefillChunkMetadata,
     DeepseekV41IndexerBackend,
+)
+from vllm.v1.attention.ops.rocm_opus_mxfp4_indexer import (
+    OPUS_PAGE_ROWS,
+    OpusCandidatePool,
+    opus_mxfp4_indexer_supported,
+    opus_page_entries_error,
 )
 from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     _ROCM_MXFP4_DECODE_ROWS_KERNEL,
@@ -92,7 +103,7 @@ class RocmMxfp4GatherLaunch:
     """[1] int32 compressed context of the request."""
     row_ends: torch.Tensor
     """[rows] int32 exclusive compressed key bound of each row."""
-    pool: tuple[dict, torch.Tensor] | None = None
+    pool: tuple[dict, torch.Tensor] | OpusCandidatePool | None = None
     """The resolved candidate lists, built by the first consumer layer and
     reused by the rest."""
 
@@ -201,8 +212,17 @@ class RocmMxfp4IndexerMetadata(DeepseekV32IndexerMetadata):
     decode_shard: DecodeRowShard | None = None
     decode_use_gather: bool = False
     """Whether the candidate consumers gather for the decode rows."""
-    decode_gather: tuple[dict, torch.Tensor] | None = None
+    decode_gather: tuple[dict, torch.Tensor] | OpusCandidatePool | None = None
     """The pool the first consumer resolved for the decode rows."""
+    opus_pool_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    """gfx1250: the persistent page ids, positions and slot ends the decode
+    pool is resolved into (sliced to the step's rows)."""
+    opus_row_starts: torch.Tensor | None = None
+    """gfx1250: [rows + 1] int32 0, 1, 2, ...: the decode rows as one-row
+    sequences. A persistent buffer, so FULL graphs capture a fixed pointer."""
+    opus_seq_starts: torch.Tensor | None = None
+    """gfx1250: [seqs + 1] int32 0, next_n, 2 * next_n, ...: the native decode
+    sequences."""
     gather_launches: list[RocmMxfp4GatherLaunch] = field(default_factory=list)
     """The prefill rows of the chunks that gather, as the consumers launch
     them."""
@@ -404,9 +424,15 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         num_heads, head_dim = hf_config.index_n_heads, hf_config.index_head_dim
         self.num_heads, self.head_dim = num_heads, head_dim
         self.page_entries = kv_cache_spec.block_size // self.compress_ratio
-        self.cache_layout = rocm_paged_mxfp4_cache_layout(
-            num_heads, head_dim, self.page_entries
-        )
+        self.opus = opus_mxfp4_indexer_supported()
+        if self.opus:
+            if (why := opus_page_entries_error(self.page_entries)) is not None:
+                raise ValueError(why)
+            self.cache_layout = None
+        else:
+            self.cache_layout = rocm_paged_mxfp4_cache_layout(
+                num_heads, head_dim, self.page_entries
+            )
         # Ragged steps take a row per query token, as do the candidate
         # consumers' gathers. Uniform steps also launch the dense layers on
         # next_n-row sequences, see native_decode.
@@ -432,13 +458,25 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         self.logits_width = max_model_len // self.compress_ratio
         # Every dense layer of this group reads the same rows through the same
         # page geometry, so the step builds their schedule once, not per layer.
-        self.decode_schedule_buffer = torch.empty(
-            rocm_mxfp4_decode_schedule_words(
-                num_heads, head_dim, self.page_entries, self.native_next_n
-            ),
-            dtype=torch.int32,
-            device=device,
+        self.decode_schedule_buffer = (
+            None
+            if self.opus
+            else torch.empty(
+                rocm_mxfp4_decode_schedule_words(
+                    num_heads, head_dim, self.page_entries, self.native_next_n
+                ),
+                dtype=torch.int32,
+                device=device,
+            )
         )
+        self.opus_row_starts = self.opus_seq_starts = None
+        if self.opus:
+            n = self.arange_buffer.shape[0] + 1
+            step = max(self.native_next_n, 1)
+            self.opus_row_starts = torch.arange(n, dtype=torch.int32, device=device)
+            self.opus_seq_starts = torch.arange(
+                0, n * step, step, dtype=torch.int32, device=device
+            )
         if vllm_config.kernel_config.enable_jit_warmup:
             _ROCM_MXFP4_DECODE_ROWS_KERNEL.register_warmup(
                 compress_ratio=self.compress_ratio,
@@ -546,6 +584,13 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 metadata.decode_shard = decode_shard
             metadata.decode_row_lens = lengths
             metadata.decode_native = native
+            if self.opus_row_starts is not None:
+                assert self.opus_seq_starts is not None
+                metadata.opus_row_starts = self.opus_row_starts[: lengths.shape[0] + 1]
+                if native is not None:
+                    assert native.next_n == self.native_next_n
+                    seqs = native.context_lens.shape[0]
+                    metadata.opus_seq_starts = self.opus_seq_starts[: seqs + 1]
             block = self.candidate_block_size
             if block:
                 lo = 0 if decode_shard is None else decode_shard.start
@@ -554,15 +599,16 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                     torch.add(lengths, block - 1, out=ends)
                     ends.floor_divide_(block)
                 metadata.decode_block_ends = ends
-            metadata.decode_schedule = build_rocm_mxfp4_decode_schedule(
-                lengths,
-                self.num_heads,
-                self.head_dim,
-                self.page_entries,
-                self.decode_schedule_buffer,
-                self.logits_width,
-                metadata.decode_native,
-            )
+            if self.decode_schedule_buffer is not None:
+                metadata.decode_schedule = build_rocm_mxfp4_decode_schedule(
+                    lengths,
+                    self.num_heads,
+                    self.head_dim,
+                    self.page_entries,
+                    self.decode_schedule_buffer,
+                    self.logits_width,
+                    metadata.decode_native,
+                )
         if base.prefill is not None:
             assert cm.seq_lens_cpu_upper_bound is not None
             qsl, qsl_cpu = cm.query_start_loc, cm.query_start_loc_cpu
@@ -603,6 +649,7 @@ class DeepseekV41RocmMxfp4IndexerMetadataBuilder(RocmMxfp4IndexerMetadataBuilder
             self.decode_shard_world = tp
             self.decode_shard_rank = get_tensor_model_parallel_rank()
         self.num_candidate_cols = 0
+        self.opus_pool_buffers: tuple[torch.Tensor, ...] | None = None
         if vllm_config.attention_config.indexer_sparse_logits:
             prefix = "attention_config.indexer_sparse_logits"
             block = self.candidate_block_size
@@ -618,20 +665,37 @@ class DeepseekV41RocmMxfp4IndexerMetadataBuilder(RocmMxfp4IndexerMetadataBuilder
                     f"{prefix} on ROCm resolves the candidate pool with a sort "
                     f"that needs a power-of-two block count, not {topk_blocks}."
                 )
-            if self.page_entries % block or block > layout.n_per_tile:
+            if layout is None:
+                if block != OPUS_PAGE_ROWS or self.page_entries % block:
+                    raise ValueError(
+                        f"{prefix} on gfx1250 needs {OPUS_PAGE_ROWS}-entry "
+                        f"candidate blocks, got {block}."
+                    )
+            elif self.page_entries % block or block > layout.n_per_tile:
                 raise ValueError(
                     f"{prefix} on ROCm needs {block}-entry candidate blocks to "
                     f"tile a {self.page_entries}-entry indexer page and fit in "
                     f"one {layout.n_per_tile}-entry shuffle group."
                 )
             self.num_candidate_cols = topk_blocks * block
+            if self.opus:
+                rows = self.expanded_block_table_buffer.shape[0]
+                pages = torch.zeros(
+                    (rows, topk_blocks), dtype=torch.int32, device=device
+                )
+                self.opus_pool_buffers = (
+                    pages,
+                    torch.zeros_like(pages),
+                    torch.zeros(rows, dtype=torch.int32, device=device),
+                )
             self.min_gather_width = self.num_candidate_cols * _GATHER_MIN_CUT_PREFILL
             self.gather_rows = rocm_mxfp4_consumer_rows(self.num_candidate_cols)
             logger.info_once(
                 "DeepSeek V4.1 indexer: candidate consumers score the %d "
-                "candidate positions with aiter's paged MXFP4 gather once the "
-                "context is %.1fx (decode) / %.1fx (prefill) as long.",
+                "candidate positions with aiter's paged MXFP4 gather (%s) once "
+                "the context is %.1fx (decode) / %.1fx (prefill) as long.",
                 self.num_candidate_cols,
+                "OPUS" if self.opus else "Triton",
                 _GATHER_MIN_CUT_DECODE,
                 _GATHER_MIN_CUT_PREFILL,
             )
@@ -647,6 +711,7 @@ class DeepseekV41RocmMxfp4IndexerMetadataBuilder(RocmMxfp4IndexerMetadataBuilder
     ) -> RocmMxfp4IndexerMetadata:
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
         if metadata.decode is not None:
+            metadata.opus_pool_buffers = self.opus_pool_buffers  # type: ignore[assignment]
             metadata.decode_use_gather = self._gather_pays(
                 metadata.max_seq_len // self.compress_ratio, _GATHER_MIN_CUT_DECODE
             )

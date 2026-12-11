@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Sparse attention indexer on aiter's paged MXFP4 MQA-logits kernel.
 
-gfx950 only. The kernel reads the preshuffled paged indexer K cache in place,
+gfx950 runs aiter's Triton kernel on its preshuffled page order; gfx1250 runs
+aiter's OPUS kernels on the natural page order (rocm_opus_mxfp4_indexer).
+Either way the kernel reads the paged indexer K cache in place,
 so no layer gathers K into a contiguous buffer, prefill included. Any model
 whose indexer supplies the inputs `rocm_mxfp4_sparse_attn_indexer` documents
 can run the dense path. DeepSeek-V4.1's two-level indexer adds to it: the
@@ -40,6 +42,18 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _max_decode_logits_rows,
     exchange_shardq_topk,
     reserve_shardq_exchange,
+)
+from vllm.v1.attention.ops.rocm_opus_mxfp4_indexer import (
+    OpusCandidatePool,
+    OpusPlanes,
+    as_i32,
+    opus_candidate_pool,
+    opus_dense_logits,
+    opus_gather_logits,
+    opus_mxfp4_indexer_supported,
+    opus_planes,
+    opus_remap_topk,
+    seq_starts,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -159,7 +173,11 @@ def rocm_mxfp4_indexer_k_store(
     writes the key in the order its MQA-logits kernel reads with `num_heads`
     query heads."""
     assert use_fp4_cache, "the ROCm indexer cache op writes MXFP4 only"
-    layout = rocm_paged_mxfp4_cache_layout(num_heads, k_pre.shape[1], k_cache.shape[1])
+    layout = (
+        None
+        if opus_mxfp4_indexer_supported()
+        else rocm_paged_mxfp4_cache_layout(num_heads, k_pre.shape[1], k_cache.shape[1])
+    )
     k_norm_rope_mxfp4_cache, _ = _aiter_indexer_cache_ops()
     k_norm_rope_mxfp4_cache(
         k_pre,
@@ -185,10 +203,13 @@ def rocm_mxfp4_indexer_q_quant(
     weights_out_dtype: torch.dtype = torch.float32,
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
     """`fused_indexer_q_rope_quant` for the ROCm MXFP4 indexer, on aiter's op:
-    ((packed [T, H, D // 2], e8m0 as one int32 per head [T, H]), fp32
-    weights)."""
-    assert use_fp4 and weights_out_dtype == torch.float32, (
-        "the ROCm indexer quantizes Q to MXFP4 and scores with fp32 weights"
+    ((packed [T, H, D // 2], e8m0 as one int32 per head [T, H]), weights).
+    The weights are fp32 for gfx950's kernel and bf16 for OPUS (gfx1250),
+    whatever `weights_out_dtype` asks: only these kernels read them."""
+    assert use_fp4, "the ROCm indexer quantizes Q to MXFP4"
+    opus = opus_mxfp4_indexer_supported()
+    assert opus or weights_out_dtype == torch.float32, (
+        "aiter's gfx950 MXFP4 indexer scores with fp32 weights"
     )
     _, q_rope_mxfp4_quant = _aiter_indexer_cache_ops()
     q_packed, q_scale, weights_out = q_rope_mxfp4_quant(
@@ -197,6 +218,7 @@ def rocm_mxfp4_indexer_q_quant(
         index_q_cos_sin_cache,
         index_weights,
         index_weights_softmax_scale * index_weights_head_scale,
+        weights_dtype=torch.bfloat16 if opus else torch.float32,
     )
     return (q_packed, q_scale.view(torch.int32).squeeze(-1)), weights_out
 
@@ -428,7 +450,7 @@ def reserve_rocm_mxfp4_indexer_workspace(
         nblocks = triton.cdiv(logits_width, candidate_block_size)
         specs.append(((rows, nblocks), torch.float32))
         budget += budget // candidate_block_size
-    if gather_block_size:
+    if gather_block_size and not opus_mxfp4_indexer_supported():
         # aiter allocates the candidate lists: each gathered row, 8 B per
         # candidate block (int32 slot and position). The first consumer builds
         # them and they live until the step ends, across the later layers, so
@@ -545,6 +567,8 @@ class _Layer:
     candidates: torch.Tensor | None
     block: int
     full_graph: bool
+    planes: OpusPlanes | None = None
+    """gfx1250: the cache as OPUS's block-strided planes (kv is then unused)."""
 
     @property
     def num_heads(self) -> int:
@@ -596,7 +620,8 @@ def _layer(
     assert isinstance(metadata, RocmMxfp4IndexerMetadata), (
         "the ROCm MXFP4 indexer needs RocmMxfp4IndexerMetadataBuilder metadata"
     )
-    kv = _kv_view(kv_cache, head_dim)
+    planes = opus_planes(kv_cache) if opus_mxfp4_indexer_supported() else None
+    kv = kv_cache if planes is not None else _kv_view(kv_cache, head_dim)
     num_heads = q_values.shape[1]
     # Under ShardQ the prefill chunks index the shardq_gather_indices tokens,
     # which begin with the decode rows.
@@ -617,6 +642,7 @@ def _layer(
         candidates=candidate_blocks,
         block=candidate_block_size,
         full_graph=forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL,
+        planes=planes,
     )
 
 
@@ -645,6 +671,8 @@ def _dense_prefill(
     plan: "RocmMxfp4PrefillPlan",
     candidate_write: bool,
 ) -> None:
+    if layer.planes is not None:
+        return _opus_dense_prefill(layer, chunk, plan, candidate_write)
     pa = _aiter()
     t0, t1 = chunk.token_start, chunk.token_end
     logits = layer.q.new_empty((t1 - t0, plan.width), dtype=torch.float32)
@@ -683,6 +711,8 @@ def _dense_prefill(
 
 
 def _dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> None:
+    if layer.planes is not None:
+        return _opus_dense_decode(layer, logits_width, candidate_write)
     metadata = layer.metadata
     lengths = metadata.decode_row_lens
     assert metadata.decode is not None and lengths is not None
@@ -739,6 +769,8 @@ def _dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> No
 def _gather_prefill(
     layer: _Layer, launch: "RocmMxfp4GatherLaunch", num_cols: int
 ) -> None:
+    if layer.planes is not None:
+        return _opus_gather_prefill(layer, launch, num_cols)
     pa = _aiter()
     assert layer.candidates is not None
     t0, t1 = launch.token_start, launch.token_end
@@ -752,6 +784,7 @@ def _gather_prefill(
             layer.head_dim,
             layer.block,
         )
+    assert isinstance(launch.pool, tuple)
     gather, slot_ends = launch.pool
     compact = layer.q.new_empty((t1 - t0, num_cols), dtype=torch.float32)
     q, q_scale, weights = layer.rows(t0, t1)
@@ -775,6 +808,8 @@ def _gather_prefill(
 
 
 def _gather_decode(layer: _Layer, num_cols: int) -> None:
+    if layer.planes is not None:
+        return _opus_gather_decode(layer, num_cols)
     pa = _aiter()
     assert layer.candidates is not None
     metadata = layer.metadata
@@ -794,6 +829,7 @@ def _gather_decode(layer: _Layer, num_cols: int) -> None:
             layer.head_dim,
             layer.block,
         )
+    assert isinstance(metadata.decode_gather, tuple)
     gather, slot_ends = metadata.decode_gather
     (compact,) = current_workspace_manager().get_simultaneous(
         ((rows, num_cols), torch.float32)
@@ -816,6 +852,224 @@ def _gather_decode(layer: _Layer, num_cols: int) -> None:
     out = layer.topk_buffer[:rows, : layer.topk_tokens]
     _topk(compact, slot_ends, out, layer.topk_tokens, _decode_step_rows(metadata, rows))
     _remap_compact_topk(out, gather["positions"], layer.block)
+
+
+def _opus_select_candidates(
+    logits: torch.Tensor,
+    row_ends: torch.Tensor,
+    block_ends: torch.Tensor,
+    out: torch.Tensor,
+    block: int,
+    scores: torch.Tensor,
+    step_rows: int | None = None,
+) -> None:
+    from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+        _block_scores_kernel,
+    )
+
+    rows = logits.shape[0]
+    if rows == 0:
+        return
+    valid = torch.empty(rows, dtype=torch.int32, device=logits.device)
+    _block_scores_kernel[(rows, 32)](
+        logits,
+        None,
+        row_ends,
+        scores,
+        valid,
+        *logits.stride(),
+        0,
+        row_ends.stride(0),
+        scores.stride(0),
+        logits.shape[1],
+        scores.shape[1],
+        block,
+        False,
+        1,
+        TILE=128,
+        FULL_WIDTH=False,
+    )
+    _topk(scores, block_ends, out, out.shape[1], step_rows)
+
+
+def _opus_dense_prefill(
+    layer: _Layer,
+    chunk: "DeepseekV32IndexerPrefillChunkMetadata",
+    plan: "RocmMxfp4PrefillPlan",
+    candidate_write: bool,
+) -> None:
+    assert layer.planes is not None
+    t0, t1 = chunk.token_start, chunk.token_end
+    rows = t1 - t0
+    logits = layer.q.new_empty((rows, plan.width), dtype=torch.float32)
+    row_ends = as_i32(plan.row_ends)
+    q, q_scale, weights = layer.q[t0:t1], layer.q_scale[t0:t1], layer.weights[t0:t1]
+    opus_dense_logits(
+        q,
+        q_scale,
+        weights,
+        layer.planes,
+        chunk.block_table,
+        as_i32(plan.query_start_loc),
+        row_ends,
+        plan.width,
+        logits,
+        max_qlen=rows,
+    )
+    candidates = None if layer.candidates is None else layer.candidates[t0:t1]
+    if candidate_write:
+        assert candidates is not None and plan.block_ends is not None
+        scores = logits.new_empty((rows, triton.cdiv(plan.width, layer.block)))
+        _opus_select_candidates(
+            logits, row_ends, plan.block_ends, candidates, layer.block, scores
+        )
+    elif candidates is not None:
+        apply_candidate_mask(logits, None, row_ends, candidates, layer.block)
+    _topk(
+        logits,
+        row_ends,
+        layer.topk_buffer[t0:t1, : layer.topk_tokens],
+        layer.topk_tokens,
+    )
+
+
+def _opus_dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> None:
+    assert layer.planes is not None
+    metadata = layer.metadata
+    lengths = metadata.decode_row_lens
+    assert metadata.decode is not None and lengths is not None
+    rows = lengths.shape[0]
+    if rows == 0:
+        return
+    specs = [((rows, logits_width), torch.float32)]
+    if candidate_write:
+        specs.append(((rows, triton.cdiv(logits_width, layer.block)), torch.float32))
+    logits, *scores = current_workspace_manager().get_simultaneous(*specs)
+    native = metadata.decode_native
+    if native is not None:
+        block_table = native.block_table
+        query_start_loc = metadata.opus_seq_starts
+        max_qlen = native.next_n
+    else:
+        block_table = metadata.decode.block_table
+        assert block_table.shape[0] == rows, "one block-table row per query row"
+        query_start_loc = metadata.opus_row_starts
+        max_qlen = 1
+    assert query_start_loc is not None, "the builder sets OPUS's sequence starts"
+    opus_dense_logits(
+        layer.q[:rows],
+        layer.q_scale[:rows],
+        layer.weights[:rows],
+        layer.planes,
+        block_table,
+        query_start_loc,
+        lengths,
+        logits_width,
+        logits,
+        max_qlen=max_qlen,
+    )
+    candidates = None if layer.candidates is None else layer.candidates[:rows]
+    step_rows = _decode_step_rows(metadata, rows)
+    if scores:
+        assert candidates is not None and metadata.decode_block_ends is not None
+        _opus_select_candidates(
+            logits,
+            lengths,
+            metadata.decode_block_ends,
+            candidates,
+            layer.block,
+            scores[0],
+            step_rows,
+        )
+    elif candidates is not None:
+        _apply_candidate_mask_strided(logits, None, lengths, candidates, layer.block)
+    _topk(
+        logits,
+        lengths,
+        layer.topk_buffer[:rows, : layer.topk_tokens],
+        layer.topk_tokens,
+        step_rows,
+    )
+
+
+def _opus_gather(
+    layer: _Layer,
+    pool: OpusCandidatePool,
+    lo: int,
+    hi: int,
+    compact: torch.Tensor,
+    row_starts: torch.Tensor,
+    step_rows: int | None = None,
+) -> None:
+    assert layer.planes is not None
+    opus_gather_logits(
+        layer.q[lo:hi],
+        layer.q_scale[lo:hi],
+        layer.weights[lo:hi],
+        layer.planes,
+        pool,
+        compact,
+        row_starts,
+    )
+    out = layer.topk_buffer[lo:hi, : layer.topk_tokens]
+    _topk(compact, pool.slot_ends, out, layer.topk_tokens, step_rows)
+    opus_remap_topk(out, pool)
+
+
+def _opus_gather_prefill(
+    layer: _Layer, launch: "RocmMxfp4GatherLaunch", num_cols: int
+) -> None:
+    assert layer.planes is not None and layer.candidates is not None
+    t0, t1 = launch.token_start, launch.token_end
+    if launch.pool is None:
+        row_ends = as_i32(launch.row_ends)
+        launch.pool = opus_candidate_pool(
+            layer.candidates[t0:t1],
+            launch.block_table,
+            row_ends,
+            layer.planes,
+            layer.block,
+        )
+    pool = launch.pool
+    assert isinstance(pool, OpusCandidatePool)
+    compact = layer.q.new_empty((t1 - t0, num_cols), dtype=torch.float32)
+    _opus_gather(layer, pool, t0, t1, compact, seq_starts(layer.q.device, t1 - t0, 1))
+
+
+def _opus_gather_decode(layer: _Layer, num_cols: int) -> None:
+    assert layer.planes is not None and layer.candidates is not None
+    metadata = layer.metadata
+    lengths = metadata.decode_row_lens
+    assert metadata.decode is not None and lengths is not None
+    rows = lengths.shape[0]
+    if rows == 0:
+        return
+    (compact,) = current_workspace_manager().get_simultaneous(
+        ((rows, num_cols), torch.float32)
+    )
+    if metadata.decode_gather is None:
+        buffers = metadata.opus_pool_buffers
+        assert buffers is not None, "the builder sizes the OPUS candidate pool"
+        metadata.decode_gather = opus_candidate_pool(
+            layer.candidates[:rows],
+            metadata.decode.block_table,
+            lengths,
+            layer.planes,
+            layer.block,
+            out=(buffers[0][:rows], buffers[1][:rows], buffers[2][:rows]),
+        )
+    pool = metadata.decode_gather
+    assert isinstance(pool, OpusCandidatePool)
+    assert metadata.opus_row_starts is not None
+    _opus_gather(
+        layer,
+        pool,
+        0,
+        rows,
+        compact,
+        metadata.opus_row_starts,
+        _decode_step_rows(metadata, rows),
+    )
 
 
 def _decode_step_rows(metadata: "RocmMxfp4IndexerMetadata", rows: int) -> int:

@@ -89,6 +89,9 @@ from vllm.v1.attention.backends.mla.sparse_indexer import (
     DeepseekV41SparseIndexerBackend,
 )
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
+from vllm.v1.attention.ops.rocm_opus_mxfp4_indexer import (
+    opus_mxfp4_indexer_supported,
+)
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
@@ -1404,6 +1407,8 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
                 if self.sparse_logits
                 and not self.rocm_mxfp4
                 and not current_platform.is_device_capability_family(90)
+                else 512
+                if self.rocm_mxfp4 and opus_mxfp4_indexer_supported()
                 else None
             ),
         )
