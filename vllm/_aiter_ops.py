@@ -3005,6 +3005,28 @@ class rocm_aiter_ops:
         )
         return False
 
+    @staticmethod
+    @functools.cache
+    def _sparse_mla_fp8_kernel_on_gfx1250() -> bool:
+        try:
+            from aiter.ops.triton.attention.sparse_mla import FP8_KERNEL_ONLY_ARCHS
+        except ImportError:
+            return False
+        return "gfx1250" in FP8_KERNEL_ONLY_ARCHS
+
+    @classmethod
+    @if_aiter_supported
+    def is_triton_sparse_mla_plain_fp8_enabled(cls) -> bool:
+        """Whether aiter's sparse MLA serves a plain per-tensor fp8 KV cache.
+
+        On gfx1250 it is the only kernel for that cache, so it needs no opt-in.
+        """
+        from vllm.platforms.rocm import on_gfx1250
+
+        if on_gfx1250():
+            return cls._AITER_ENABLED and cls._sparse_mla_fp8_kernel_on_gfx1250()
+        return cls.is_triton_sparse_mla_enabled()
+
     @classmethod
     @if_aiter_supported
     def is_triton_gemm_enabled(cls) -> bool:

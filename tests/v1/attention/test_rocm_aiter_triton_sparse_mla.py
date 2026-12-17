@@ -327,8 +327,35 @@ def test_aiter_sparse_mla_stays_off_with_kv_connector(monkeypatch, model) -> Non
 
     rocm = importlib.import_module(f"vllm.models.{model}.amd.rocm")
     monkeypatch.setattr(rocm_aiter_ops, "is_triton_sparse_mla_enabled", lambda: True)
-    assert rocm._aiter_sparse_mla_enabled(False)
-    assert not rocm._aiter_sparse_mla_enabled(True)
+    dtype = ("fp8_ds_mla",) if model == "deepseek_v41" else ()
+    assert rocm._aiter_sparse_mla_enabled(False, *dtype)
+    assert not rocm._aiter_sparse_mla_enabled(True, *dtype)
+
+
+@pytest.mark.parametrize("has_kernel", [False, True])
+def test_v41_plain_fp8_kv_takes_aiter_sparse_mla_on_gfx1250(
+    monkeypatch, has_kernel: bool
+) -> None:
+    """On gfx1250 a plain fp8 KV cache runs aiter's sparse MLA whenever aiter
+    has the gfx1250 fp8 kernel, without the gfx950 opt-in flag."""
+    import vllm.models.deepseek_v41.amd.rocm as rocm
+    import vllm.platforms.rocm as rocm_platform
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm_platform, "on_gfx1250", lambda: True)
+    monkeypatch.setattr(
+        rocm_aiter_ops, "_sparse_mla_fp8_kernel_on_gfx1250", lambda: has_kernel
+    )
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "0")
+    rocm_aiter_ops.refresh_env_variables()
+    try:
+        assert rocm._aiter_sparse_mla_enabled(False, "fp8_e4m3") == has_kernel
+        assert not rocm._aiter_sparse_mla_enabled(True, "fp8_e4m3")
+        assert not rocm._aiter_sparse_mla_enabled(False, "fp8_ds_mla")
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
 
 
 def _swa_forward_mqa_case(

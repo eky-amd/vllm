@@ -112,10 +112,14 @@ def _indexer_shardq_enabled(vllm_config: VllmConfig) -> bool:
     )
 
 
-def _aiter_sparse_mla_enabled(has_foreign_kv_writer: bool) -> bool:
+def _aiter_sparse_mla_enabled(has_foreign_kv_writer: bool, kv_cache_dtype: str) -> bool:
     from vllm._aiter_ops import rocm_aiter_ops
 
-    if not rocm_aiter_ops.is_triton_sparse_mla_enabled():
+    if kv_cache_dtype == "fp8_e4m3":
+        enabled = rocm_aiter_ops.is_triton_sparse_mla_plain_fp8_enabled()
+    else:
+        enabled = rocm_aiter_ops.is_triton_sparse_mla_enabled()
+    if not enabled:
         return False
     # The aiter kernel does not scrub NaNs, so like the trust check above it
     # needs a cache only the canonical writer has touched.
@@ -522,7 +526,8 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
             max_tokens, dtype=torch.int32, device=self.device
         )
         self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
-            kv_connector_may_load_foreign_kv(self.vllm_config)
+            kv_connector_may_load_foreign_kv(self.vllm_config),
+            self.vllm_config.cache_config.cache_dtype,
         )
         # Set while this step's causal decode SWA metadata is already written.
         self.decode_meta_prelaunched = False
@@ -804,7 +809,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                     "are not supported."
                 )
         self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
-            self._has_foreign_kv_writer
+            self._has_foreign_kv_writer, self.kv_cache_dtype
         )
         self._plain_fp8_kv = self.kv_cache_torch_dtype == torch.float8_e4m3fn
         if self._plain_fp8_kv:
