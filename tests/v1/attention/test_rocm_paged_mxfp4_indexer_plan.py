@@ -36,6 +36,9 @@ from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
     plan_prefill_chunks,
     split_prefill_chunks,
 )
+from vllm.v1.attention.ops.rocm_opus_mxfp4_indexer import (
+    opus_mxfp4_indexer_supported,
+)
 from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     RocmPagedMxfp4CacheLayout,
     _fill_topk_rows,
@@ -373,6 +376,8 @@ ADAPTIVE_STEPS = [
 )
 @pytest.mark.parametrize("adaptive", [False, True], ids=["uniform", "adaptive"])
 def test_decode_metadata_matches_torch_path(monkeypatch, cls, ratio, adaptive):
+    if ratio == 4 and opus_mxfp4_indexer_supported():
+        pytest.skip("gfx1250 needs 64-entry indexer blocks; ratio 4 at 128 has 32")
     module = rocm_paged_mxfp4_indexer
     monkeypatch.setattr(
         module,

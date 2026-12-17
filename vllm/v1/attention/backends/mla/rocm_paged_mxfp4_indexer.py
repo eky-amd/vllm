@@ -383,6 +383,8 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
     Requirements are checked here, at engine start.
     """
 
+    opus_starts: tuple[torch.Tensor, ...] | None = None
+
     @classmethod
     def get_cudagraph_support(
         cls,
@@ -446,7 +448,6 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         # Every dense layer of this group reads the same rows through the same
         # page geometry, so the step builds their schedule once, not per layer.
         self.decode_schedule_buffer: torch.Tensor | None = None
-        self.opus_starts: tuple[torch.Tensor, ...] | None = None
         if self.opus:
             n = self.arange_buffer.shape[0] + 1
             self.opus_starts = tuple(
